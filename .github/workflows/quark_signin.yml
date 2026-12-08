@@ -68,12 +68,12 @@ jobs:
           COOKIE_QUARK: ${{ secrets.COOKIE_QUARK }}
         run: python checkIn_Quark.py
 
-      # ========== 签到失败推送 ==========
-      - name: 发送 Server酱 失败通知
-        if: failure()
+      # ========== 签到成功推送 ==========
+      - name: 发送 Server酱 成功通知
+        if: success() && steps.cache-success.outputs.cache-hit != 'true'
         run: |
           curl -sS -X POST "https://sctapi.ftqq.com/${{ secrets.SERVERCHAN_SENDKEY }}.send" \
-            -d "title=夸克签到失败 ❌" \
+            -d "title=夸克签到成功 ✅" \
             -d "desp=仓库：${{ github.repository }}%0A触发原因：${{ github.event.inputs.reason }}%0A时间：$(TZ='Asia/Shanghai' date '+%Y-%m-%d %H:%M:%S')%0A详情：${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
 
       - name: 生成今日成功标记
