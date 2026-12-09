@@ -63,18 +63,24 @@ jobs:
         run: python -m pip install --disable-pip-version-check -r requirements.txt
 
       - name: 执行签到脚本
+        id: signin
         if: steps.cache-success.outputs.cache-hit != 'true'
         env:
           COOKIE_QUARK: ${{ secrets.COOKIE_QUARK }}
-        run: python checkIn_Quark.py
+        run: |
+          python checkIn_Quark.py 2>&1 | tee signin.log
 
-      # ========== 签到成功推送 ==========
+      # ========== 签到成功推送（含累计容量详情） ==========
       - name: 发送 Server酱 成功通知
         if: success() && steps.cache-success.outputs.cache-hit != 'true'
         run: |
+          LOG_CONTENT=$(cat signin.log)
+          # 把换行转换成 Server酱 支持的 %0A
+          LOG_CONTENT=$(echo "$LOG_CONTENT" | sed ':a;N;$!ba;s/\n/%0A/g')
+          
           curl -sS -X POST "https://sctapi.ftqq.com/${{ secrets.SERVERCHAN_SENDKEY }}.send" \
             -d "title=夸克签到成功 ✅" \
-            -d "desp=仓库：${{ github.repository }}%0A触发原因：${{ github.event.inputs.reason }}%0A时间：$(TZ='Asia/Shanghai' date '+%Y-%m-%d %H:%M:%S')%0A详情：${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            -d "desp=仓库：${{ github.repository }}%0A触发原因：${{ github.event.inputs.reason }}%0A时间：$(TZ='Asia/Shanghai' date '+%Y-%m-%d %H:%M:%S')%0A%0A【签到详情】%0A${LOG_CONTENT}%0A%0A详情：${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
 
       # ========== 签到失败推送 ==========
       - name: 发送 Server酱 失败通知
