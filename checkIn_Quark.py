@@ -1,8 +1,10 @@
 """Quark cloud-drive daily sign-in.
 
 The script accepts one or more account entries from ``COOKIE_QUARK``. Accounts
-may be separated by a newline or ``&&``. Both the legacy kps/sign/vcode format
-and the newer captured-URL format are supported.
+may be separated by a newline or ``&&``. Supported formats per account:
+1. Raw captured URL: ``https://drive-m.quark.cn/...&kps=...&sign=...&vcode=...``
+2. Key-value with URL: ``url=https://drive-m.quark.cn/...;user=备注``
+3. Legacy key-value: ``kps=...;sign=...;vcode=...;user=备注``
 """
 
 from __future__ import annotations
@@ -21,6 +23,13 @@ import requests
 INFO_URL = "https://drive-m.quark.cn/1/clouddrive/capacity/growth/info"
 SIGN_URL = "https://drive-m.quark.cn/1/clouddrive/capacity/growth/sign"
 REQUIRED_PARAMS = ("kps", "sign", "vcode")
+DEFAULT_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+    ),
+    "Accept": "application/json, text/plain, */*",
+}
 
 
 class ConfigError(ValueError):
@@ -53,9 +62,9 @@ def split_account_entries(raw_value: str | None) -> list[str]:
 def extract_params(url: str) -> dict[str, str]:
     """Extract the credentials used by the mobile growth API from a URL."""
 
-    # Quark credentials may contain literal "+" characters.  parse_qs() treats
+    # Quark credentials may contain literal "+" characters. parse_qs() treats
     # "+" as a space (application/x-www-form-urlencoded semantics), which
-    # corrupts newer captured URLs.  Split the raw query ourselves and apply
+    # corrupts captured URLs. Split the raw query ourselves and apply
     # percent-decoding only, preserving literal plus signs exactly as captured.
     query: dict[str, str] = {}
     for part in urlparse(url).query.split("&"):
@@ -72,24 +81,35 @@ def extract_params(url: str) -> dict[str, str]:
 
 
 def parse_account(entry: str, index: int) -> dict[str, str]:
-    """Parse and validate one account entry."""
+    """Parse and validate one account entry without leaking secret values."""
 
+    stripped = entry.strip()
     account: dict[str, str] = {}
-    for field in entry.split(";"):
+
+    if stripped.startswith(("http://", "https://")):
+        # Allow pasting a raw captured URL directly (optionally followed by ;user=...)
+        raw_url, _, rest = stripped.partition(";")
+        account["url"] = raw_url.strip()
+        tail_fields = rest.split(";") if rest else []
+    else:
+        tail_fields = stripped.split(";")
+
+    for field in tail_fields:
         field = field.strip()
         if not field:
             continue
         if "=" not in field:
-            raise ConfigError(f"第 {index} 个账号存在无效字段：{field}")
+            raise ConfigError(f"第 {index} 个账号存在无效字段（缺少 '='）")
         key, value = field.split("=", 1)
         key = key.strip()
         if not key:
             raise ConfigError(f"第 {index} 个账号存在空字段名")
         account[key] = value.strip()
 
-    if "url" in account:
+    if account.get("url"):
         for key, value in extract_params(account["url"]).items():
-            account.setdefault(key, value)
+            if value and not account.get(key):
+                account[key] = value
 
     missing = [key for key in REQUIRED_PARAMS if not account.get(key)]
     if missing:
@@ -97,7 +117,8 @@ def parse_account(entry: str, index: int) -> dict[str, str]:
             f"第 {index} 个账号缺少必要参数：{', '.join(missing)}"
         )
 
-    account.setdefault("user", f"账号{index}")
+    if not account.get("user"):
+        account["user"] = f"账号{index}"
     return account
 
 
@@ -105,7 +126,7 @@ def _api_error_message(payload: dict, fallback: str) -> str:
     message = payload.get("message") or payload.get("msg")
     code = payload.get("code")
     if message:
-        return str(message)
+        return f"{message}（code={code}）" if code is not None else str(message)
     if code is not None:
         return f"{fallback}（code={code}）"
     return fallback
@@ -121,8 +142,19 @@ class Quark:
         timeout: int = 20,
     ) -> None:
         self.account = account
+        self._owns_session = session is None
         self.session = session or requests.Session()
         self.timeout = timeout
+
+    def close(self) -> None:
+        if self._owns_session:
+            self.session.close()
+
+    def __enter__(self) -> Quark:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
 
     @staticmethod
     def convert_bytes(value: int | float) -> str:
@@ -144,28 +176,50 @@ class Quark:
     def _request(self, method: str, url: str, **kwargs) -> dict:
         stage = "查询签到状态" if method == "GET" else "提交签到"
         attempts = 3 if method == "GET" else 1
+        headers = {**DEFAULT_HEADERS, **kwargs.pop("headers", {})}
+
         for attempt in range(1, attempts + 1):
             started = time.monotonic()
             try:
-                response = self.session.request(method, url, timeout=self.timeout, **kwargs)
-                response.raise_for_status()
-                payload = response.json()
-                if not isinstance(payload, dict):
-                    raise QuarkAPIError(f"{stage}返回格式异常")
-                return payload
+                response = self.session.request(
+                    method, url, timeout=self.timeout, headers=headers, **kwargs
+                )
             except (requests.Timeout, requests.ConnectionError) as exc:
-                print(f"⚠️ {stage}第 {attempt}/{attempts} 次失败：{type(exc).__name__}，耗时 {time.monotonic()-started:.1f}s")
+                print(
+                    f"⚠️ {stage}第 {attempt}/{attempts} 次失败："
+                    f"{type(exc).__name__}，耗时 {time.monotonic() - started:.1f}s"
+                )
                 if attempt == attempts:
-                    raise QuarkAPIError(f"{stage}网络失败（{type(exc).__name__}）") from exc
+                    raise QuarkAPIError(
+                        f"{stage}网络失败（{type(exc).__name__}）"
+                    ) from exc
                 time.sleep(2 ** (attempt - 1) + random.uniform(0, 1))
+                continue
             except requests.RequestException as exc:
-                status = getattr(getattr(exc, "response", None), "status_code", None)
-                if method == "GET" and status in (429, 500, 502, 503, 504) and attempt < attempts:
-                    time.sleep(2 ** (attempt - 1) + random.uniform(0, 1))
-                    continue
-                raise QuarkAPIError(f"{stage}请求失败（HTTP {status or 'unknown'}）") from exc
+                raise QuarkAPIError(f"{stage}请求异常（{type(exc).__name__}）") from exc
+
+            status = response.status_code
+            if method == "GET" and status in (429, 500, 502, 503, 504) and attempt < attempts:
+                print(f"⚠️ {stage}第 {attempt}/{attempts} 次返回 HTTP {status}，准备重试")
+                time.sleep(2 ** (attempt - 1) + random.uniform(0, 1))
+                continue
+
+            try:
+                payload = response.json()
             except ValueError as exc:
+                if status >= 400:
+                    raise QuarkAPIError(f"{stage}请求失败（HTTP {status}）") from exc
                 raise QuarkAPIError(f"{stage}返回了无法解析的数据") from exc
+
+            if not isinstance(payload, dict):
+                raise QuarkAPIError(f"{stage}返回格式异常")
+
+            if status >= 400:
+                detail = _api_error_message(payload, f"HTTP {status}")
+                raise QuarkAPIError(f"{stage}请求失败（{detail}）")
+
+            return payload
+
         raise QuarkAPIError(f"{stage}重试耗尽")
 
     def get_growth_info(self) -> dict:
@@ -224,8 +278,14 @@ class Quark:
                 if not isinstance(verified, dict) or not verified.get("sign_daily"):
                     raise QuarkAPIError("未确认签到成功，等待定时补签") from exc
                 reward = verified.get("sign_daily_reward", 0)
-                lines.append("✅ 复查确认今日已签到")
+                v_progress = verified.get("sign_progress", progress)
+                v_target = verified.get("sign_target", target)
+                lines.append(
+                    f"✅ 复查确认今日已签到 +{self.convert_bytes(reward)}，"
+                    f"连签进度（{v_progress}/{v_target}）"
+                )
                 return "\n".join(lines)
+
             next_progress = progress + 1 if isinstance(progress, int) else "?"
             lines.append(
                 f"✅ 签到成功 +{self.convert_bytes(reward)}，"
@@ -258,9 +318,11 @@ def main(
 
     for index, entry in enumerate(entries, start=1):
         heading = f"🙍🏻‍♂️ 第 {index} 个账号"
+        client: Quark | None = None
         try:
             account = parse_account(entry, index)
-            result = quark_factory(account).do_sign()
+            client = quark_factory(account)
+            result = client.do_sign()
             results.append(f"{heading}\n{result}")
         except (ConfigError, QuarkAPIError, KeyError, TypeError, ValueError) as exc:
             failures += 1
@@ -268,6 +330,9 @@ def main(
         except Exception as exc:  # Keep later accounts running on unexpected errors.
             failures += 1
             results.append(f"{heading}\n❌ 未知错误：{type(exc).__name__}")
+        finally:
+            if client is not None and hasattr(client, "close"):
+                client.close()
 
     summary = "\n\n".join(results)
     send("夸克自动签到", summary)
