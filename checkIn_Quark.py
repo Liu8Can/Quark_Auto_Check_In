@@ -31,11 +31,28 @@ class QuarkAPIError(RuntimeError):
     """Raised when the Quark API cannot complete a sign-in operation."""
 
 
+def push_arcadia_message(title: str, content: str) -> None:
+    try:
+        data = requests.post(
+            "http://127.0.0.1:5678/api/inner/message/push",
+            json={"title": title, "content": content, "type": "info"},
+            timeout=10,
+        ).json()
+        if data["code"] == 1:
+            print("✅ 已将消息推送至 Arcadia 消息中心")
+        else:
+            print(f"⚠️ Arcadia 消息中心推送失败：{data['message']}")
+    except Exception as error:
+        print(f"⚠️ Arcadia 消息中心推送失败：{error}")
+
+
 def send(title: str, message: str) -> None:
     """Print a notification-compatible summary."""
 
     print(f"{title}:\n{message}")
 
+    if os.getenv("ARCADIA_DIR"):
+        push_arcadia_message(title, message)
 
 def split_account_entries(raw_value: str | None) -> list[str]:
     """Split COOKIE_QUARK into non-empty account entries."""
